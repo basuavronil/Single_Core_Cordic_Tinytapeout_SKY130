@@ -1,38 +1,28 @@
 // ============================================================================
-// cordic_iter.v  --  Single-core (iterative) CORDIC, fixed 16-bit version
-// ----------------------------------------------------------------------------
-// One add/sub/shift datapath is reused for 16 clock cycles per operation.
-// No parameters, functions or tasks: all combinational logic is in
-// always @(*) blocks, all sequential logic in one always @(posedge clk).
+// cordic_iter.v  --  Simple single-core CORDIC (16-bit, 16 steps)
+// ============================================================================
+// WHAT IT DOES
+//   mode = 1 (vectoring): give (x, y)  -> get magnitude and angle
+//                         x_out = 1.6468 * sqrt(x^2 + y^2)
+//                         z_out = angle of (x, y)
+//   mode = 0 (rotation) : give (x, y) and an angle z -> arrow turned by z
+//                         (x_in = 19898, y_in = 0 gives 32767*cos z, 32767*sin z)
 //
-// Modes (circular coordinates):
-//   mode = 0  ROTATION : rotate (x,y) by angle z
-//                         x_out = K*(x*cos z - y*sin z)
-//                         y_out = K*(y*cos z + x*sin z)
-//   mode = 1  VECTORING: rotate (x,y) onto the +x axis
-//                         x_out = K*sqrt(x^2 + y^2)
-//                         z_out = z + atan2(y, x)
-//   K ~= 1.6467602581 (CORDIC gain, NOT compensated).
-//   For sin/cos: rotation mode with x_in = 19898 (= 32767/K), y_in = 0.
+// ANGLES: 16-bit number where 65536 = 360 deg  (16384 = 90 deg, 32768 = 180 deg)
 //
-// Number formats:
-//   x_in, y_in   : signed 16-bit (any fixed-point scale, outputs use the same)
-//   z_in, z_out  : signed 16-bit binary angle: 65536 == 2*pi
-//                  (0x4000 = +pi/2, 0x8000 = -pi, full +-pi range supported)
-//   x_out, y_out : signed 18-bit (2 extra MSBs absorb K*sqrt(2) growth)
+// THE FORMULAS (one step per clock, i = step number 0..15)
+//   Turning down:  x_next = x + (y >>> i)    y_next = y - (x >>> i)    z_next = z + angle[i]
+//   Turning up  :  x_next = x - (y >>> i)    y_next = y + (x >>> i)    z_next = z - angle[i]
 //
-// Internal widths: x/y = 22 bits (2 MSB guard + 16 + 4 LSB guard)
-//                  z   = 20 bits (16 + 4 LSB guard), 2^20 == 2*pi
-//
-// Timing: pulse `start` while busy=0. `done` is high for one cycle 16 clocks
-// later, with outputs valid in that same cycle; outputs hold until the next
-// result. A new start is accepted in the cycle done is high (17-cycle rate).
+// HOW TO USE
+//   Put inputs on x_in/y_in/z_in/mode, pulse start for 1 clock.
+//   16 clocks later done = 1 for 1 clock, and the outputs are ready.
 // ============================================================================
 module cordic_iter (
     input  wire               clk,
-    input  wire               rst,      // synchronous, active high
+    input  wire               rst,
     input  wire               start,
-    input  wire               mode,     // 0 = rotation, 1 = vectoring
+    input  wire               mode,     // 1 = find magnitude/angle, 0 = rotate
     input  wire signed [15:0] x_in,
     input  wire signed [15:0] y_in,
     input  wire signed [15:0] z_in,
@@ -42,159 +32,164 @@ module cordic_iter (
     output reg                busy,
     output reg                done
 );
+
     // ------------------------------------------------------------------
-    // State registers
+    // Registers: the present values
+    //   x, y : 22 bits = 2 extra on top (arrow grows) + 16 + 4 extra on
+    //          the bottom (keep the fractions lost when shifting)
+    //   z    : 20 bits = 16 + 4 extra on the bottom
     // ------------------------------------------------------------------
     reg signed [21:0] x, y;
     reg signed [19:0] z;
-    reg        [3:0]  iter;
-    reg               mode_r;
+    reg        [3:0]  step;       // step number i = 0..15
+    reg               mode_reg;   // mode saved at start
 
     // ------------------------------------------------------------------
-    // atan(2^-i) ROM, 2^20 == 2*pi
+    // BLOCK 1: angle for this step = atan(1 / 2^step)
+    //          (20-bit units, 2^20 = 360 deg)
     // ------------------------------------------------------------------
-    reg signed [19:0] atan_i;
+    reg signed [19:0] step_angle;
+
     always @(*) begin
-        case (iter)
-            4'd0 : atan_i = 20'sd131072;   // 45.000 deg
-            4'd1 : atan_i = 20'sd77376;    // 26.565 deg
-            4'd2 : atan_i = 20'sd40884;    // 14.036 deg
-            4'd3 : atan_i = 20'sd20753;
-            4'd4 : atan_i = 20'sd10417;
-            4'd5 : atan_i = 20'sd5213;
-            4'd6 : atan_i = 20'sd2607;
-            4'd7 : atan_i = 20'sd1304;
-            4'd8 : atan_i = 20'sd652;
-            4'd9 : atan_i = 20'sd326;
-            4'd10: atan_i = 20'sd163;
-            4'd11: atan_i = 20'sd81;
-            4'd12: atan_i = 20'sd41;
-            4'd13: atan_i = 20'sd20;
-            4'd14: atan_i = 20'sd10;
-            4'd15: atan_i = 20'sd5;
-            default: atan_i = 20'sd0;
+        case (step)
+            4'd0 : step_angle = 20'sd131072;  // 45.000 deg
+            4'd1 : step_angle = 20'sd77376;   // 26.565 deg
+            4'd2 : step_angle = 20'sd40884;   // 14.036 deg
+            4'd3 : step_angle = 20'sd20753;   //  7.125 deg
+            4'd4 : step_angle = 20'sd10417;   //  3.576 deg
+            4'd5 : step_angle = 20'sd5213;    //  1.790 deg
+            4'd6 : step_angle = 20'sd2607;    //  0.895 deg
+            4'd7 : step_angle = 20'sd1304;    //  0.448 deg
+            4'd8 : step_angle = 20'sd652;
+            4'd9 : step_angle = 20'sd326;
+            4'd10: step_angle = 20'sd163;
+            4'd11: step_angle = 20'sd81;
+            4'd12: step_angle = 20'sd41;
+            4'd13: step_angle = 20'sd20;
+            4'd14: step_angle = 20'sd10;
+            4'd15: step_angle = 20'sd5;
+            default: step_angle = 20'sd0;
         endcase
     end
 
     // ------------------------------------------------------------------
-    // Shared micro-rotation datapath (the single core)
+    // BLOCK 2: one CORDIC step (the formulas)
     // ------------------------------------------------------------------
-    reg signed [21:0] x_sh, y_sh, x_nx, y_nx;
-    reg signed [19:0] z_nx;
-    reg               dir_ccw;           // 1 = rotate counter-clockwise
+    reg               turn_up;               // 1 = turn up, 0 = turn down
+    reg signed [21:0] x_shifted, y_shifted;  // x / 2^step, y / 2^step
+    reg signed [21:0] x_next, y_next;        // next values
+    reg signed [19:0] z_next;
 
     always @(*) begin
-        x_sh = x >>> iter;               // barrel shifters
-        y_sh = y >>> iter;
-
-        if (mode_r)
-            dir_ccw = y[21];             // vectoring: drive y -> 0
+        // which way to turn?
+        if (mode_reg == 1'b1)
+            turn_up = (y < 0);    // find angle : y below axis -> turn up
         else
-            dir_ccw = ~z[19];            // rotation : drive z -> 0
+            turn_up = (z >= 0);   // rotate     : angle still left -> turn up
 
-        if (dir_ccw) begin
-            x_nx = x - y_sh;
-            y_nx = y + x_sh;
-            z_nx = z - atan_i;
+        // shift right by the step number
+        x_shifted = x >>> step;
+        y_shifted = y >>> step;
+
+        // add / subtract (always using the PRESENT x and y)
+        if (turn_up) begin
+            x_next = x - y_shifted;
+            y_next = y + x_shifted;
+            z_next = z - step_angle;
         end else begin
-            x_nx = x + y_sh;
-            y_nx = y - x_sh;
-            z_nx = z + atan_i;
+            x_next = x + y_shifted;
+            y_next = y - x_shifted;
+            z_next = z + step_angle;
         end
     end
 
     // ------------------------------------------------------------------
-    // Input extension + quadrant pre-rotation by +-pi/2 (exact)
+    // BLOCK 3: starting values
+    //   Add the 4 extra bits (x16), and if the arrow is too far away
+    //   (more than 90 deg) turn it by 90 deg first, because the 16 small
+    //   step angles only add up to about 100 deg.
     // ------------------------------------------------------------------
-    reg signed [21:0] xe, ye, x0, y0;
-    reg signed [19:0] ze, z0;
+    reg signed [21:0] x_big, y_big, x_start, y_start;
+    reg signed [19:0] z_big, z_start;
 
     always @(*) begin
-        xe = {{2{x_in[15]}}, x_in, 4'b0000};
-        ye = {{2{y_in[15]}}, y_in, 4'b0000};
-        ze = {z_in, 4'b0000};
+        // widen: 2 copies of the sign bit on top, 4 zeros on the bottom
+        x_big = {{2{x_in[15]}}, x_in, 4'b0000};
+        y_big = {{2{y_in[15]}}, y_in, 4'b0000};
+        z_big = {z_in, 4'b0000};
 
-        x0 = xe;
-        y0 = ye;
-        z0 = ze;
+        // default: no pre-turn
+        x_start = x_big;
+        y_start = y_big;
+        z_start = z_big;
 
-        if (mode == 1'b0) begin
-            // rotation: bring z into [-pi/2, pi/2)
-            if (z_in[15:14] == 2'b01) begin          // [ pi/2,  pi)
-                x0 = -ye;
-                y0 =  xe;
-                z0 = ze - 20'sd262144;              // - pi/2
-            end else if (z_in[15:14] == 2'b10) begin // [-pi, -pi/2)
-                x0 =  ye;
-                y0 = -xe;
-                z0 = ze + 20'sd262144;              // + pi/2
+        if (mode == 1'b1) begin
+            // find angle: arrow on the left side (x < 0)?
+            if (x_in < 0 && y_in >= 0) begin       // top-left: turn down 90
+                x_start =  y_big;
+                y_start = -x_big;
+                z_start =  z_big + 20'sd262144;      // + 90 deg
             end
-        end else if (x_in[15]) begin
-            // vectoring: bring vector into right half-plane
-            if (!y_in[15]) begin
-                x0 =  ye;
-                y0 = -xe;
-                z0 = ze + 20'sd262144;
-            end else begin
-                x0 = -ye;
-                y0 =  xe;
-                z0 = ze - 20'sd262144;
+            if (x_in < 0 && y_in < 0) begin        // bottom-left: turn up 90
+                x_start = -y_big;
+                y_start =  x_big;
+                z_start =  z_big - 20'sd262144;      // - 90 deg
+            end
+        end else begin
+            // rotate: angle bigger than 90 deg?
+            if (z_in >= 16'sd16384) begin          // 90..180 deg: turn up 90
+                x_start = -y_big;
+                y_start =  x_big;
+                z_start =  z_big - 20'sd262144;
+            end
+            if (z_in < -16'sd16384) begin          // -180..-90 deg: turn down 90
+                x_start =  y_big;
+                y_start = -x_big;
+                z_start =  z_big + 20'sd262144;
             end
         end
     end
 
     // ------------------------------------------------------------------
-    // Output rounding: drop 4 guard bits, round half up
-    // ------------------------------------------------------------------
-    reg signed [21:0] x_rnd, y_rnd;
-    reg signed [19:0] z_rnd;
-
-    always @(*) begin
-        x_rnd = x_nx + 22'sd8;
-        y_rnd = y_nx + 22'sd8;
-        z_rnd = z_nx + 20'sd8;
-    end
-
-    // ------------------------------------------------------------------
-    // Control / registers
+    // BLOCK 4: registers -- start, run 16 steps, output
     // ------------------------------------------------------------------
     always @(posedge clk) begin
         if (rst) begin
-            busy   <= 1'b0;
-            done   <= 1'b0;
-            iter   <= 4'd0;
-            mode_r <= 1'b0;
-            x      <= 22'sd0;
-            y      <= 22'sd0;
-            z      <= 20'sd0;
-            x_out  <= 18'sd0;
-            y_out  <= 18'sd0;
-            z_out  <= 16'sd0;
+            x <= 0;  y <= 0;  z <= 0;
+            step <= 0;  mode_reg <= 0;
+            busy <= 0;  done <= 0;
+            x_out <= 0;  y_out <= 0;  z_out <= 0;
         end else begin
-            done <= 1'b0;
-            if (!busy) begin
+            done <= 0;
+
+            if (busy == 0) begin
+                // waiting: load the arrow when start comes
                 if (start) begin
-                    x      <= x0;
-                    y      <= y0;
-                    z      <= z0;
-                    mode_r <= mode;
-                    iter   <= 4'd0;
-                    busy   <= 1'b1;
+                    x <= x_start;
+                    y <= y_start;
+                    z <= z_start;
+                    mode_reg <= mode;
+                    step <= 0;
+                    busy <= 1;
                 end
             end else begin
-                x <= x_nx;
-                y <= y_nx;
-                z <= z_nx;
-                if (iter == 4'd15) begin
-                    busy  <= 1'b0;
-                    done  <= 1'b1;
-                    x_out <= x_rnd[21:4];
-                    y_out <= y_rnd[21:4];
-                    z_out <= z_rnd[19:4];
+                // running: save the next values (x and y together)
+                x <= x_next;
+                y <= y_next;
+                z <= z_next;
+
+                if (step == 15) begin
+                    // last step: remove the 4 extra bits (+8 = round to nearest)
+                    x_out <= (x_next + 22'sd8) >>> 4;
+                    y_out <= (y_next + 22'sd8) >>> 4;
+                    z_out <= (z_next + 20'sd8) >>> 4;
+                    busy  <= 0;
+                    done  <= 1;
                 end else begin
-                    iter <= iter + 4'd1;
+                    step <= step + 1;
                 end
             end
         end
     end
+
 endmodule
