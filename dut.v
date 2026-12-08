@@ -1,34 +1,34 @@
 // ============================================================================
 // cordic_iter.v  --  Simple single-core CORDIC (16-bit, 16 steps)
+//                    Finds the MAGNITUDE and ANGLE of a vector (x, y)
 // ============================================================================
 // WHAT IT DOES
-//   mode = 1 (vectoring): give (x, y)  -> get magnitude and angle
-//                         x_out = 1.6468 * sqrt(x^2 + y^2)
-//                         z_out = angle of (x, y)
-//   mode = 0 (rotation) : give (x, y) and an angle z -> arrow turned by z
-//                         (x_in = 19898, y_in = 0 gives 32767*cos z, 32767*sin z)
+//   Give (x, y)  ->  get
+//       x_out = 1.6468 * sqrt(x^2 + y^2)     (divide by 1.6468 for the magnitude)
+//       z_out = angle of (x, y)              (65536 = 360 deg)
 //
-// ANGLES: 16-bit number where 65536 = 360 deg  (16384 = 90 deg, 32768 = 180 deg)
+// HOW: keep turning the arrow (x, y) until it lies flat on the x-axis (y = 0).
+//      x then holds the length, z holds the total amount we turned.
 //
 // THE FORMULAS (one step per clock, i = step number 0..15)
-//   Turning down:  x_next = x + (y >>> i)    y_next = y - (x >>> i)    z_next = z + angle[i]
-//   Turning up  :  x_next = x - (y >>> i)    y_next = y + (x >>> i)    z_next = z - angle[i]
+//   y positive -> turn down:  x_next = x + (y >>> i)   y_next = y - (x >>> i)   z_next = z + angle[i]
+//   y negative -> turn up  :  x_next = x - (y >>> i)   y_next = y + (x >>> i)   z_next = z - angle[i]
+//
+// ANGLES: 16-bit number where 65536 = 360 deg
+//         (16384 = 90 deg, 32768 = 180 deg, negative = clockwise from +x)
 //
 // HOW TO USE
-//   Put inputs on x_in/y_in/z_in/mode, pulse start for 1 clock.
-//   16 clocks later done = 1 for 1 clock, and the outputs are ready.
+//   Put the vector on x_in / y_in, pulse start for 1 clock.
+//   16 clocks later done = 1 for 1 clock, and x_out / z_out are ready.
 // ============================================================================
 module cordic_iter (
     input  wire               clk,
     input  wire               rst,
     input  wire               start,
-    input  wire               mode,     // 1 = find magnitude/angle, 0 = rotate
     input  wire signed [15:0] x_in,
     input  wire signed [15:0] y_in,
-    input  wire signed [15:0] z_in,
-    output reg  signed [17:0] x_out,
-    output reg  signed [17:0] y_out,
-    output reg  signed [15:0] z_out,
+    output reg  signed [17:0] x_out,    // 1.6468 * magnitude
+    output reg  signed [15:0] z_out,    // angle
     output reg                busy,
     output reg                done
 );
@@ -42,7 +42,6 @@ module cordic_iter (
     reg signed [21:0] x, y;
     reg signed [19:0] z;
     reg        [3:0]  step;       // step number i = 0..15
-    reg               mode_reg;   // mode saved at start
 
     // ------------------------------------------------------------------
     // BLOCK 1: angle for this step = atan(1 / 2^step)
@@ -81,11 +80,8 @@ module cordic_iter (
     reg signed [19:0] z_next;
 
     always @(*) begin
-        // which way to turn?
-        if (mode_reg == 1'b1)
-            turn_up = (y < 0);    // find angle : y below axis -> turn up
-        else
-            turn_up = (z >= 0);   // rotate     : angle still left -> turn up
+        // which way to turn? arrow below the axis -> turn up
+        turn_up = (y < 0);
 
         // shift right by the step number
         x_shifted = x >>> step;
@@ -105,48 +101,32 @@ module cordic_iter (
 
     // ------------------------------------------------------------------
     // BLOCK 3: starting values
-    //   Add the 4 extra bits (x16), and if the arrow is too far away
-    //   (more than 90 deg) turn it by 90 deg first, because the 16 small
-    //   step angles only add up to about 100 deg.
+    //   Add the 4 extra bits (x16). If the arrow points left (x < 0),
+    //   turn it by 90 deg first, because the 16 small step angles only
+    //   add up to about 100 deg. z starts at +90 or -90 to remember that.
     // ------------------------------------------------------------------
     reg signed [21:0] x_big, y_big, x_start, y_start;
-    reg signed [19:0] z_big, z_start;
+    reg signed [19:0] z_start;
 
     always @(*) begin
         // widen: 2 copies of the sign bit on top, 4 zeros on the bottom
         x_big = {{2{x_in[15]}}, x_in, 4'b0000};
         y_big = {{2{y_in[15]}}, y_in, 4'b0000};
-        z_big = {z_in, 4'b0000};
 
-        // default: no pre-turn
+        // default: no pre-turn, z starts at 0
         x_start = x_big;
         y_start = y_big;
-        z_start = z_big;
+        z_start = 20'sd0;
 
-        if (mode == 1'b1) begin
-            // find angle: arrow on the left side (x < 0)?
-            if (x_in < 0 && y_in >= 0) begin       // top-left: turn down 90
-                x_start =  y_big;
-                y_start = -x_big;
-                z_start =  z_big + 20'sd262144;      // + 90 deg
-            end
-            if (x_in < 0 && y_in < 0) begin        // bottom-left: turn up 90
-                x_start = -y_big;
-                y_start =  x_big;
-                z_start =  z_big - 20'sd262144;      // - 90 deg
-            end
-        end else begin
-            // rotate: angle bigger than 90 deg?
-            if (z_in >= 16'sd16384) begin          // 90..180 deg: turn up 90
-                x_start = -y_big;
-                y_start =  x_big;
-                z_start =  z_big - 20'sd262144;
-            end
-            if (z_in < -16'sd16384) begin          // -180..-90 deg: turn down 90
-                x_start =  y_big;
-                y_start = -x_big;
-                z_start =  z_big + 20'sd262144;
-            end
+        if (x_in < 0 && y_in >= 0) begin       // top-left: turn down 90
+            x_start =  y_big;
+            y_start = -x_big;
+            z_start =  20'sd262144;              // +90 deg
+        end
+        if (x_in < 0 && y_in < 0) begin        // bottom-left: turn up 90
+            x_start = -y_big;
+            y_start =  x_big;
+            z_start = -20'sd262144;              // -90 deg
         end
     end
 
@@ -156,9 +136,9 @@ module cordic_iter (
     always @(posedge clk) begin
         if (rst) begin
             x <= 0;  y <= 0;  z <= 0;
-            step <= 0;  mode_reg <= 0;
+            step <= 0;
             busy <= 0;  done <= 0;
-            x_out <= 0;  y_out <= 0;  z_out <= 0;
+            x_out <= 0;  z_out <= 0;
         end else begin
             done <= 0;
 
@@ -168,7 +148,6 @@ module cordic_iter (
                     x <= x_start;
                     y <= y_start;
                     z <= z_start;
-                    mode_reg <= mode;
                     step <= 0;
                     busy <= 1;
                 end
@@ -181,7 +160,6 @@ module cordic_iter (
                 if (step == 15) begin
                     // last step: remove the 4 extra bits (+8 = round to nearest)
                     x_out <= (x_next + 22'sd8) >>> 4;
-                    y_out <= (y_next + 22'sd8) >>> 4;
                     z_out <= (z_next + 20'sd8) >>> 4;
                     busy  <= 0;
                     done  <= 1;
